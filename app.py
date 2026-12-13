@@ -13,11 +13,11 @@ app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024
 
 DATA_DIR = os.environ.get("DATA_DIR", ".")
 os.makedirs(DATA_DIR, exist_ok=True)
-SCRIPTS_DIR = os.path.join(DATA_DIR, "scripts")
+SCRIPTS_DIR = os.path.abspath(os.path.join(DATA_DIR, "scripts"))
 os.makedirs(SCRIPTS_DIR, exist_ok=True)
 META_FILE = os.path.join(DATA_DIR, "scripts_meta.json")
 KEEPALIVE_URL = os.environ.get("KEEPALIVE_URL", "")
-KEEPALIVE_INTERVAL = int(os.environ.get("KEEPALIVE_INTERVAL", "600"))
+KEEPALIVE_INTERVAL = int(os.environ.get("KEEPALIVE_INTERVAL", "300"))
 HOSTER_KEY = "ZEN_HOSTER"
 
 INDEX_HTML = r'''
@@ -430,6 +430,8 @@ _load_meta()
 
 def _list_scripts():
     out = []
+    if not os.path.isdir(SCRIPTS_DIR):
+        return out
     for fname in sorted(os.listdir(SCRIPTS_DIR)):
         if not fname.endswith(".py"): continue
         sid = fname[:-3]
@@ -442,29 +444,36 @@ def _list_scripts():
     return out
 
 def _spawn(sid):
-    fpath = os.path.join(SCRIPTS_DIR, sid + ".py")
-    if not os.path.exists(fpath): return False, "file not found"
+    fname = sid + ".py"
+    fpath = os.path.join(SCRIPTS_DIR, fname)
+    if not os.path.exists(fpath):
+        return False, f"file not found: {fpath}"
     proc = PROCS.get(sid)
-    if proc and proc.poll() is None: return False, "already running"
+    if proc and proc.poll() is None:
+        return False, "already running"
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     try:
         new_proc = subprocess.Popen(
-            [sys.executable, "-u", fpath],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=env, bufsize=0, cwd=SCRIPTS_DIR,
+            [sys.executable, "-u", fname],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            bufsize=0,
+            cwd=SCRIPTS_DIR,
         )
     except Exception as e:
         return False, str(e)
     PROCS[sid] = new_proc
     LOGS[sid] = []
-    _append_log(sid, f"[START] {sid}.py · pid {new_proc.pid}")
+    _append_log(sid, f"[START] {fname} · pid {new_proc.pid}")
     threading.Thread(target=_reader, args=(sid, new_proc), daemon=True).start()
     return True, "started"
 
 def _stop(sid):
     proc = PROCS.get(sid)
-    if not proc or proc.poll() is not None: return False, "not running"
+    if not proc or proc.poll() is not None:
+        return False, "not running"
     try:
         proc.terminate()
         try: proc.wait(timeout=5)
@@ -483,11 +492,15 @@ def _delete(sid):
     return True, "deleted"
 
 def _keepalive():
-    if not KEEPALIVE_URL: return
+    if not KEEPALIVE_URL:
+        return
     import requests
     while True:
-        try: requests.get(KEEPALIVE_URL, timeout=10)
-        except Exception: pass
+        try:
+            requests.get(KEEPALIVE_URL, timeout=10)
+            print(f"[KEEPALIVE] pinged {KEEPALIVE_URL}")
+        except Exception as e:
+            print(f"[KEEPALIVE] failed: {e}")
         time.sleep(KEEPALIVE_INTERVAL)
 
 threading.Thread(target=_keepalive, daemon=True).start()
@@ -525,21 +538,27 @@ def api_auth():
 
 @app.route("/health")
 def health():
-    return jsonify({"ok": True, "ts": int(time.time()), "scripts": len(_list_scripts()), "running": sum(1 for p in PROCS.values() if p.poll() is None)})
+    return jsonify({"ok": True, "ts": int(time.time()),
+                    "scripts": len(_list_scripts()),
+                    "running": sum(1 for p in PROCS.values() if p.poll() is None)})
 
 @app.route("/api/upload", methods=["POST"])
 @key_required
 def api_upload():
-    if "file" not in request.files: return jsonify({"ok": False, "msg": "no file"})
+    if "file" not in request.files:
+        return jsonify({"ok": False, "msg": "no file"})
     f = request.files["file"]
     if not f.filename or not f.filename.endswith(".py"):
         return jsonify({"ok": False, "msg": "must be .py"})
     safe = "".join(c for c in f.filename if c.isalnum() or c in "._- ")
-    if not safe.endswith(".py"): safe += ".py"
+    if not safe.endswith(".py"):
+        safe += ".py"
     sid = safe[:-3]
     fpath = os.path.join(SCRIPTS_DIR, safe)
-    try: f.save(fpath)
-    except Exception as e: return jsonify({"ok": False, "msg": f"save failed: {e}"})
+    try:
+        f.save(fpath)
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"save failed: {e}"})
     _stop(sid)
     ok, msg = _spawn(sid)
     with META_LOCK:
@@ -590,23 +609,27 @@ def api_scripts():
 @app.route("/api/logs/<sid>")
 @key_required
 def api_logs(sid):
-    with LOG_LOCK: return jsonify({"lines": LOGS.get(sid, [])})
+    with LOG_LOCK:
+        return jsonify({"lines": LOGS.get(sid, [])})
 
 @app.route("/api/pip_install", methods=["POST"])
 @key_required
 def api_pip_install():
     data = request.get_json() or {}
     pkg = str(data.get("package", "")).strip()
-    if not pkg: return jsonify({"ok": False, "msg": "package empty"})
+    if not pkg:
+        return jsonify({"ok": False, "msg": "package empty"})
     if not re.match(r"^[A-Za-z0-9._\-\[\]>=<]+$", pkg):
         return jsonify({"ok": False, "msg": "invalid package name"})
     try:
-        r = subprocess.run([sys.executable, "-m", "pip", "install", pkg], capture_output=True, text=True, timeout=180)
+        r = subprocess.run([sys.executable, "-m", "pip", "install", pkg],
+                           capture_output=True, text=True, timeout=180)
         out = (r.stdout or "")[-2000:] + (r.stderr or "")[-2000:]
         return jsonify({"ok": r.returncode == 0, "output": out})
     except subprocess.TimeoutExpired:
         return jsonify({"ok": False, "msg": "pip timed out (180s)"})
-    except Exception as e: return jsonify({"ok": False, "msg": str(e)})
+    except Exception as e:
+        return jsonify({"ok": False, "msg": str(e)})
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
